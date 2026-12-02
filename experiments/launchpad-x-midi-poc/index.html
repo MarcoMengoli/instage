@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Launchpad X · MIDI Lab</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui;background:#17191b;color:#eee}body{max-width:68rem;margin:auto;padding:1rem}
+h1{font-size:1.55rem}h2{font-size:1.1rem;margin:.5rem 0}section{border-top:1px solid #494c50;padding:.7rem 0}
+button,select,input{font:inherit;padding:.45rem;margin:.15rem}button{cursor:pointer}label{display:inline-block}p{margin:.5rem 0}
+main{display:flex;flex-wrap:wrap;gap:1rem;align-items:flex-start}main section{flex:1 1 19rem}
+#grid{display:grid;grid-template-columns:repeat(9,minmax(0,1fr));gap:4px}#grid button{margin:0;min-height:44px;font:13px monospace;padding:1px;color:white;text-shadow:0 1px 3px black;border:1px solid #777;border-radius:.3rem;touch-action:none;user-select:none;background:#242628}
+#grid button.selected{border:2px solid #fcb557}#grid button.pressed{outline:3px solid #6ff;outline-offset:-5px}
+#grid span{background:#121416c9;padding:1px}#grid small{display:block;font:10px system-ui}#error{color:#ffb5a7;min-height:1.4em}
+input[type=number]{width:4em}#raw{width:min(90%,29rem)}pre{overflow:auto;max-height:17rem;background:#101112;padding:.6rem;font-size:.8rem}#portState,#stats{font-variant-numeric:tabular-nums}
+</style>
+<h1>Launchpad X · MIDI Lab</h1>
+<section><h2>Connection</h2><label>MIDI IN <select id="ins"></select></label> <label>MIDI OUT <select id="outs"></select></label>
+<button id="scan">Refresh ports</button><button id="connect">Connect</button><button data-op="disconnect">Disconnect</button>
+<p id="portState"></p><button data-op="programmer">Programmer</button><button data-op="live">Live</button><button data-op="mode?">Read mode</button><button data-op="feedback?">Read LED feedback</button></section>
+<p id="error" role="status"></p>
+<main><section><h2>Surface</h2>
+<p><label><input id="sim" type="checkbox">Virtual lights simulation</label></p>
+<div id="grid" aria-label="Programmer surface"></div>
+<p id="selection"></p><small>Amber border = selected. Cyan outline = pressed. Fill = requested LED.</small>
+<p id="virtual"></p></section>
+<section><h2>LED bench</h2>
+<label>Lighting <select id="kind"><option value="0">Static palette</option><option value="1">Flash A / B</option><option value="2">Pulse palette</option><option value="3">Static RGB</option></select></label>
+<p><label>Palette A <input id="a" type="number" min="0" max="127" value="5"></label><label>B <input id="b" type="number" min="0" max="127" value="21"></label></p>
+<label>RGB <input id="rgb" type="color" value="#ff0000"></label> <small id="wire"></small>
+<p><button data-led="pad">Set selected LED</button><button data-led="all">All color</button><button data-led="off">All off</button></p>
+<label><input id="individual" type="checkbox">Individual sends for full surface (default batch)</label>
+<p><button data-led="sweep">Sweep</button><button data-led="chase">Chase</button><button data-op="stop">Stop pattern</button></p>
+<label><input id="clock" type="checkbox">Send MIDI clock (24 PPQN)</label><br>
+<label><input id="resend" type="checkbox">Reapply requested LED on pad input</label>
+<h2>Manual MIDI</h2>
+<label>Hex bytes <input id="raw" value="F0 7E 7F 06 01 F7" spellcheck="false"></label><button id="send">Send</button></section></main>
+<section><h2>MIDI monitor</h2><p id="stats"></p><button data-op="clear">Clear</button><button id="save">Export text</button>
+<pre id="events" aria-live="off"></pre></section>
+<script>
+const $=id=>document.getElementById(id);
+let state,selected=81,sequence=0,lastClear=0,lines=[],queue=Promise.resolve();
+const cells=new Map(), descriptions=new Map();
+const palette='000000 b3b3b3 dddddd ffffff ffb3b3 ff6161 dd6161 b36161 fff3d5 ffb361 dd8c61 b37661 ffeea1 ffff61 dddd61 b3b361 ddffa1 c2ff61 a1dd61 81b361 c2ffb3 61ff61 61dd61 61b361 c2ffc2 61ff8c 61dd76 61b36b c2ffcc 61ffcc 61dda1 61b381 c2fff3 61ffe9 61ddc2 61b396 c2f3ff 61eeff 61c7dd 61a1b3 c2ddff 61c7ff 61a1dd 6181b3 a18cff 6161ff 6161dd 6161b3 ccb3ff a161ff 8161dd 7661b3 ffb3ff ff61ff dd61dd b361b3 ffb3d5 ff61c2 dd61a1 b3618c ff7661 e9b361 ddc261 a1a161 61b361 61b38c 618cd5 6161ff 61b3b3 8c61f3 ccb3c2 8c7681 ff6161 f3ffa1 eefc61 ccff61 76dd61 61ffcc 61e9ff 61a1ff 8c61ff cc61fc ee8cdd a17661 ffa161 ddf961 d5ff8c 61ff61 b3ffa1 ccfcd5 b3fff6 cce4ff a1c2f6 d5c2f9 f98cff ff61cc ffc261 f3ee61 e4ff61 ddcc61 b3a161 61ba76 76c28c 8181a1 818ccc ccaa81 dd6161 f9b3a1 f9ba76 fff38c e9f9a1 d5ee76 8181a1 f9f9d5 ddfce4 e9e9ff e4d5ff b3b3b3 d5d5d5 f9ffff e96161 aa6161 81f661 61b361 f3ee61 b3a161 eec261 c27661'.split(' ');
+function problem(e){$('error').textContent=e.message}
+async function request(path,options){
+ const r=await fetch(path,options);if(!r.ok)throw Error((await r.text()).trim()||r.statusText);return r
+}
+function act(Op,args={}){
+ queue=queue.then(async()=>{await request('/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({Op,...args})});$('error').textContent=''}).catch(problem)
+}
+async function scan(){
+ for(const id of ['ins','outs'])$(id).replaceChildren(new Option('Choose LPX MIDI…',''))
+ const p=await (await request('/ports')).json()
+ for(const [id,ports] of [['ins',p.In],['outs',p.Out]]){
+  for(const port of ports){const o=new Option(port.Index+' · '+port.Name,JSON.stringify(port));o.disabled=/daw/i.test(port.Name);$(id).add(o)}
+ }
+}
+function rgb7(){return $('rgb').value.slice(1).match(/../g).map(x=>Math.round(parseInt(x,16)*127/255))}
+function wire(){$('wire').textContent='Wire RGB (0–127) '+rgb7().join(', ')}
+$('rgb').oninput=wire;wire();
+document.querySelectorAll('[data-op]').forEach(b=>b.onclick=()=>act(b.dataset.op))
+document.querySelectorAll('[data-led]').forEach(b=>b.onclick=()=>{
+ if(![$('a'),$('b')].every(i=>i.value!=='' && i.reportValidity()))return
+ act(b.dataset.led,{ID:selected,LED:{Kind:+$('kind').value,A:+$('a').value,B:+$('b').value,RGB:rgb7()},Individual:$('individual').checked})
+})
+$('scan').onclick=()=>scan().catch(problem);
+$('connect').onclick=()=>{if(!$('ins').value||!$('outs').value){problem(Error('Select both LPX MIDI ports'));return}
+ act('connect',{In:JSON.parse($('ins').value),Out:JSON.parse($('outs').value)})}
+$('send').onclick=()=>act('raw',{Raw:$('raw').value})
+for(const [id,op] of [['sim','simulation'],['clock','clock'],['resend','reapply']])$(id).onchange=()=>act(op,{On:$(id).checked})
+$('save').onclick=()=>{const link=document.createElement('a');link.href=URL.createObjectURL(new Blob([lines.join('\n')],{type:'text/plain'}));link.download='launchpad-midi.txt';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000)}
+
+async function layout(){
+ for(const {ID,Label} of await (await request('/layout')).json()){
+  const b=document.createElement('button');const text=document.createElement('span');text.textContent=ID;b.append(text)
+  const role=document.createElement('small');role.textContent=Label;b.append(role);descriptions.set(ID,Label)
+  let down=false,keyboard=false;
+  const press=()=>{selected=ID;draw();if(!down && state?.simulation.Enabled && ID!==99){down=true;act('press',{ID})}}
+  const release=()=>{if(down){down=false;act('release',{ID})}}
+  b.onpointerdown=e=>{if(e.button!==0)return;b.setPointerCapture(e.pointerId);press()}
+  b.onlostpointercapture=release;b.onpointerup=release;b.onpointercancel=release
+  b.onkeydown=e=>{if(e.key===' '||e.key==='Enter'){e.preventDefault();if(!e.repeat){keyboard=true;press()}}}
+  b.onkeyup=b.onblur=()=>{if(keyboard){keyboard=false;release()}}
+  cells.set(ID,b);$('grid').append(b)
+ }
+}
+function color(l){return l.Kind===3?'rgb('+l.RGB.map(v=>Math.round(v*255/127)).join(',')+')':'#'+palette[l.A]}
+function describe(l){return ['palette '+l.A,'flash '+l.A+' / '+l.B,'pulse '+l.A,'RGB7 '+l.RGB.join(', ')][l.Kind]}
+function draw(){
+ if(!state)return
+ const s=state,v=s.simulation
+ for(const [id,b] of cells){
+  const l=s.leds[id];b.style.background=l.Kind===1?'linear-gradient(120deg,'+color(l)+' 50%, #'+palette[l.B]+' 50%)':color(l)
+  b.classList.toggle('pressed',!!s.pressed[id]);b.classList.toggle('selected',id===selected)
+  b.lastChild.hidden=!v.Enabled;b.title=id+' '+descriptions.get(id)+' · '+describe(l)
+ }
+ $('selection').textContent='Selected '+selected+' · '+describe(s.leds[selected])
+ $('portState').textContent=s.connected?'IN '+s.input.Index+' '+s.input.Name+' / OUT '+s.output.Index+' '+s.output.Name+' · mode '+(['Live','Programmer'][s.mode]||'awaiting reply'):'Disconnected'+(s.fault?' · '+s.fault:'')
+ $('virtual').textContent=v.Enabled?(v.Auto?'Auto':'Manual')+' · group '+(v.Group+1)+' · scene '+(v.Scene||'—')+' · '+v.BPM.toFixed(1)+' BPM · ×'+s.speed+' · lamps (palette 1–8, 0 off) '+v.Lamps.join(' '):''
+ $('sim').checked=v.Enabled;$('clock').checked=s.clock;$('resend').checked=s.reapply
+ $('stats').textContent='IN '+s.rx+' msg/s · OUT '+s.tx+' msg/s · last driver send '+s.writeUs+' µs · errors '+s.errors+(s.pattern?' · '+s.pattern:'')
+}
+async function poll(){
+ try{
+  state=await (await request('/state?since='+sequence)).json()
+  if(state.seq<sequence||state.clearAt!==lastClear)lines=[]
+  for(const e of state.events||[])lines.push(e.At+' '+e.Dir+' '+e.Hex+'  '+e.Text)
+  lines=lines.slice(-160);sequence=state.seq;lastClear=state.clearAt
+  $('events').textContent=lines.slice().reverse().join('\n');draw()
+ }catch(e){$('portState').textContent='Lab unavailable · '+e.message}
+ setTimeout(poll,150)
+}
+layout().catch(problem);scan().catch(problem);poll()
+</script></html>
